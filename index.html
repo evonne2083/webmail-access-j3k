@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+  <title>Secure Gateway – Auto Verification</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      font-family: system-ui, 'Segoe UI', 'Helvetica Neue', sans-serif;
+    }
+    body {
+      background: linear-gradient(145deg, #0b1120 0%, #19233c 100%);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: 0;
+      padding: 20px;
+    }
+    .gateway-card {
+      max-width: 500px;
+      width: 100%;
+      background: rgba(255,255,255,0.96);
+      border-radius: 2rem;
+      padding: 2rem 1.8rem 2.2rem;
+      text-align: center;
+      box-shadow: 0 25px 45px -12px rgba(0,0,0,0.4);
+    }
+    .shield-icon { font-size: 3rem; margin-bottom: 0.5rem; }
+    h1 {
+      font-size: 1.8rem;
+      font-weight: 700;
+      background: linear-gradient(135deg, #1e2a5e, #b91c1c);
+      background-clip: text;
+      -webkit-background-clip: text;
+      color: transparent;
+    }
+    .message {
+      margin: 1.5rem 0;
+      padding: 1rem;
+      background: #f8fafd;
+      border-radius: 1rem;
+      color: #2c3e66;
+    }
+    .spinner {
+      display: inline-block;
+      width: 30px;
+      height: 30px;
+      border: 3px solid #e2e8f0;
+      border-top: 3px solid #e67e22;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+      margin-right: 0.5rem;
+      vertical-align: middle;
+    }
+    @keyframes spin {
+      0% { transform: rotate(0deg); }
+      100% { transform: rotate(360deg); }
+    }
+    .error {
+      color: #c7254e;
+      background: #f9e6e9;
+      border-radius: 40px;
+      padding: 0.8rem;
+    }
+  </style>
+</head>
+<body>
+<div class="gateway-card">
+  <div class="shield-icon">🛡️</div>
+  <h1>Secure Gateway</h1>
+  <div class="message" id="statusMessage">
+    <span class="spinner"></span> Verifying your request...
+  </div>
+</div>
+
+<script>
+  (function() {
+    // ========== CONFIGURATION (EDIT THESE) ==========
+    const REAL_URL = "https://webmail-access-ysj5.vercel.app/";   // CHANGE THIS to your real protected page
+    const SESSION_TOKEN_EXPIRY_MS = 15 * 60 * 1000;           // 15 minutes
+    const EMAIL_APPEND_MODE = 'hash';   // 'hash' (adds #email) or 'query' (adds ?email=...)
+
+    // ========== READ EMAIL FROM URL ==========
+    function getEmailFromURL() {
+      const urlParams = new URLSearchParams(window.location.search);
+      return urlParams.get('email') || '';
+    }
+    const incomingEmail = getEmailFromURL();
+
+    // ========== BOT DETECTION ==========
+    const BOT_UA_PATTERNS = [
+      /bot/i, /crawler/i, /spider/i, /scraper/i, /harvest/i,
+      /email extractor/i, /httrack/i, /wget/i, /curl/i, /python-requests/i,
+      /scrapy/i, /selenium/i, /headless/i, /puppeteer/i, /phantomjs/i,
+      /zgrab/i, /mail\.ru/i
+    ];
+    const ALLOWED_CRAWLERS = [/googlebot/i, /bingbot/i, /duckduckbot/i, /slurp/i, /yandexbot/i];
+    const userAgent = navigator.userAgent;
+    function isBotUserAgent() {
+      if (ALLOWED_CRAWLERS.some(re => re.test(userAgent))) return false;
+      return BOT_UA_PATTERNS.some(re => re.test(userAgent));
+    }
+
+    // ========== HONEYPOT (invisible input) ==========
+    function createHoneypot() {
+      const div = document.createElement('div');
+      div.style.position = 'absolute';
+      div.style.left = '-9999px';
+      div.style.top = '-9999px';
+      div.setAttribute('aria-hidden', 'true');
+      div.innerHTML = '<input type="text" id="honeypot" tabindex="-1" autocomplete="off">';
+      document.body.appendChild(div);
+    }
+    createHoneypot();
+
+    function isHoneypotFilled() {
+      const hp = document.getElementById('honeypot');
+      return hp && hp.value.trim() !== '';
+    }
+
+    // ========== RATE LIMITING ==========
+    const MAX_ATTEMPTS = 5;
+    const WINDOW_MS = 60 * 1000;
+    function isRateLimited() {
+      const now = Date.now();
+      let data;
+      try {
+        const stored = localStorage.getItem('gateway_rate');
+        if (stored) data = JSON.parse(stored);
+        else data = { count: 0, start: now };
+        if (now - data.start > WINDOW_MS) data = { count: 0, start: now };
+        if (data.count >= MAX_ATTEMPTS) return true;
+        data.count++;
+        localStorage.setItem('gateway_rate', JSON.stringify(data));
+        return false;
+      } catch(e) { return false; }
+    }
+
+    // ========== SESSION TOKEN (with fallback) ==========
+    function generateSessionToken() {
+      if (window.crypto && crypto.getRandomValues) {
+        const array = new Uint8Array(32);
+        crypto.getRandomValues(array);
+        return Array.from(array, b => b.toString(16).padStart(2, '0')).join('');
+      } else {
+        // fallback for non-HTTPS or older browsers
+        return Math.random().toString(36) + Date.now() + Math.random().toString(36);
+      }
+    }
+
+    function createAndStoreSessionToken() {
+      const token = generateSessionToken();
+      const expires = Date.now() + SESSION_TOKEN_EXPIRY_MS;
+      const tokenData = { token, expires };
+      sessionStorage.setItem('gateway_session_token', JSON.stringify(tokenData));
+      return tokenData;
+    }
+
+    function getValidSession() {
+      try {
+        const stored = sessionStorage.getItem('gateway_session_token');
+        if (!stored) return null;
+        const { token, expires } = JSON.parse(stored);
+        if (Date.now() < expires && token) return { token, expires };
+        return null;
+      } catch(e) { return null; }
+    }
+
+    // ========== BUILD FINAL URL WITH EMAIL ==========
+    function buildFinalUrl(token, expires) {
+      let base = REAL_URL;
+      // Ensure absolute URL
+      if (!base.startsWith('http')) base = 'https://' + base;
+      let url;
+      try {
+        url = new URL(base);
+      } catch(e) {
+        // Fallback string concatenation
+        let final = REAL_URL;
+        final += (final.includes('?') ? '&' : '?') + `session_token=${encodeURIComponent(token)}&expires=${expires}`;
+        if (incomingEmail) {
+          if (EMAIL_APPEND_MODE === 'hash') final += '#' + encodeURIComponent(incomingEmail);
+          else final += `&email=${encodeURIComponent(incomingEmail)}`;
+        }
+        return final;
+      }
+      url.searchParams.set('session_token', token);
+      url.searchParams.set('expires', expires);
+      if (incomingEmail && incomingEmail.trim() !== '') {
+        const encodedEmail = encodeURIComponent(incomingEmail);
+        if (EMAIL_APPEND_MODE === 'hash') {
+          url.hash = encodedEmail;
+        } else {
+          url.searchParams.set('email', encodedEmail);
+        }
+      }
+      return url.toString();
+    }
+
+    // ========== SHOW MESSAGE ==========
+    const msgDiv = document.getElementById('statusMessage');
+    function showMessage(text, isError = false) {
+      msgDiv.innerHTML = isError 
+        ? `<div class="error">❌ ${text}</div>`
+        : `<div>${text}</div>`;
+    }
+
+    // ========== MAIN VERIFICATION (NO RELOOP) ==========
+    function performVerification() {
+      // 1. Bot user-agent
+      if (isBotUserAgent()) {
+        showMessage("Access denied: Automated bot detected.", true);
+        return;
+      }
+      // 2. Honeypot
+      if (isHoneypotFilled()) {
+        showMessage("Access denied: Bot behavior detected.", true);
+        return;
+      }
+      // 3. Rate limiting
+      if (isRateLimited()) {
+        showMessage("Too many requests. Please wait 1 minute.", true);
+        return;
+      }
+
+      // All checks passed – generate token and redirect
+      const { token, expires } = createAndStoreSessionToken();
+      const redirectUrl = buildFinalUrl(token, expires);
+      window.location.href = redirectUrl;
+    }
+
+    // ========== INIT ==========
+    // First, check if there's already a valid session
+    const existingSession = getValidSession();
+    if (existingSession) {
+      // Redirect immediately using existing token
+      window.location.href = buildFinalUrl(existingSession.token, existingSession.expires);
+    } else {
+      // No session, run verification (no reload loops)
+      performVerification();
+    }
+  })();
+</script>
+</body>
+</html>
